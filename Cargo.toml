@@ -21,7 +21,7 @@ savepoint-core = { path = "crates/savepoint-core" }
 savepoint-ipc = { path = "crates/savepoint-ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-windows = "0.62"
+windows = "0.101"
 
 [profile.release]
 opt-level = 3
