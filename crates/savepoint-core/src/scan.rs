@@ -40,6 +40,7 @@ pub fn detect(
         by_name: HashMap::new(),
         by_gog_id: HashMap::new(),
         emulator_roots: Vec::new(),
+        folder_index: folder_index(folders),
     };
     for (i, install) in others.iter().enumerate() {
         let name = installs::normalize_name(&install.name);
@@ -81,6 +82,57 @@ struct Scanner {
     by_name: HashMap<String, Vec<usize>>,
     by_gog_id: HashMap<u64, Vec<usize>>,
     emulator_roots: Vec<String>,
+    /// Folders named like a game, by normalized name (see [`folder_index`]).
+    folder_index: HashMap<String, Vec<String>>,
+}
+
+/// Names shorter than this are too common ("Portal", "Control") to trust.
+const MIN_GUESS_NAME: usize = 8;
+
+/// Folders that could hold the saves of a game the manifest has no matching path
+/// for, such as a repack that redirects them to `%APPDATA%\.1911\<game>`:
+/// children and grandchildren of the roaming AppData and the public Documents
+/// folder, and children of Documents. Keyed by normalized folder name.
+///
+/// Inside the roaming AppData folder only hidden (dot) folders are searched
+/// deeper: that is where repacks put theirs, while the other folders there belong
+/// to programs such as mod managers that keep folders named after games too.
+fn folder_index(f: &UserFolders) -> HashMap<String, Vec<String>> {
+    let mut index = HashMap::new();
+    if !f.app_data.is_empty() {
+        index_folders(&mut index, &slash(&f.app_data), 2, true);
+    }
+    if !f.public.is_empty() {
+        index_folders(&mut index, &format!("{}/Documents", slash(&f.public)), 2, false);
+    }
+    if !f.documents.is_empty() {
+        index_folders(&mut index, &slash(&f.documents), 1, false);
+    }
+    index
+}
+
+fn subfolders(dir: &str) -> Vec<(String, String)> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = format!("{dir}/{name}");
+            (name, path)
+        })
+        .collect()
+}
+
+fn index_folders(index: &mut HashMap<String, Vec<String>>, root: &str, depth: u32, hidden_only: bool) {
+    for (name, path) in subfolders(root) {
+        index.entry(installs::normalize_name(&name)).or_default().push(path.clone());
+        if depth >= 2 && (!hidden_only || name.starts_with('.')) {
+            for (name, path) in subfolders(&path) {
+                index.entry(installs::normalize_name(&name)).or_default().push(path);
+            }
+        }
+    }
 }
 
 /// A place the game is installed. `base` is the game's own folder, `root` the
@@ -144,7 +196,15 @@ impl Scanner {
             }
         }
 
-        let has_saves = patterns.iter().any(|p| self.any_file(p));
+        let mut has_saves = patterns.iter().any(|p| self.any_file(p));
+        if !has_saves {
+            // The manifest's paths hold nothing here. A folder with the game's own name
+            // that does hold files (a repack's redirected saves) is the next best thing.
+            for guess in self.guess_save_folders(entry) {
+                patterns.push(guess);
+                has_saves = true;
+            }
+        }
         // Without saves, only a launcher-confirmed install is enough to list a game.
         if !has_saves && !found.iter().any(|i| i.trusted) {
             return None;
@@ -158,6 +218,26 @@ impl Scanner {
             exes: Vec::new(),
             steam_id: entry.steam_id,
         })
+    }
+
+    fn guess_save_folders(&mut self, entry: &Entry) -> Vec<String> {
+        let mut names: Vec<String> = entry.install_dirs.iter().map(|d| installs::normalize_name(d)).collect();
+        names.push(installs::normalize_name(&entry.name));
+        names.sort();
+        names.dedup();
+        let mut out = Vec::new();
+        for name in names {
+            if name.chars().count() < MIN_GUESS_NAME || installs::is_generic_folder(&name) {
+                continue;
+            }
+            for path in self.folder_index.get(&name).cloned().unwrap_or_default() {
+                let pattern = Pattern::escape(&path);
+                if !out.contains(&pattern) && self.any_file(&pattern) {
+                    out.push(pattern);
+                }
+            }
+        }
+        out
     }
 
     /// Launcher or folder installs that belong to this game: same GOG id, or the
@@ -275,5 +355,63 @@ impl DirCache {
             Some(names) => names.contains(&name.to_lowercase()),
             None => Path::new(path).exists(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, files: &[&str]) -> Entry {
+        Entry {
+            name: name.to_string(),
+            files: files.iter().map(|s| s.to_string()).collect(),
+            install_dirs: vec![name.to_string()],
+            steam_id: None,
+            gog_id: None,
+        }
+    }
+
+    fn make_file(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn finds_saves_a_repack_redirected_to_a_folder_named_like_the_game() {
+        let tmp = std::env::temp_dir().join(format!("savepoint-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.to_string_lossy().into_owned();
+        let folders = UserFolders {
+            home: home.clone(),
+            app_data: format!(r"{home}\AppData\Roaming"),
+            local_app_data: format!(r"{home}\AppData\Local"),
+            local_app_data_low: format!(r"{home}\AppData\LocalLow"),
+            documents: format!(r"{home}\Documents"),
+            public: format!(r"{home}\Public"),
+            program_data: format!(r"{home}\ProgramData"),
+            win_dir: format!(r"{home}\Windows"),
+            user_name: "x".to_string(),
+        };
+        make_file(&tmp.join("AppData/Roaming/.1911/Big Adventure 2/profile/slot1"));
+        // Too short a name to trust, even with files inside.
+        make_file(&tmp.join("AppData/Roaming/.1911/Portal/slot1"));
+        // A game that really has nothing on this PC.
+        // A mod manager's folder named like a game is not a save folder.
+        make_file(&tmp.join("AppData/Roaming/Mod Manager/Unrelated Game/file"));
+        fs::create_dir_all(tmp.join("AppData/Roaming/.1911/Empty Quest")).unwrap();
+
+        let entries = vec![
+            entry("Big Adventure 2", &["<winDocuments>/Big Adventure 2/Profiles"]),
+            entry("Portal", &["<winDocuments>/Portal"]),
+            entry("Empty Quest", &["<winDocuments>/Empty Quest"]),
+            entry("Unrelated Game", &["<winDocuments>/Unrelated Game"]),
+        ];
+        let games = detect(&entries, &folders, &[], &[]);
+        let _ = fs::remove_dir_all(&tmp);
+
+        let names: Vec<&str> = games.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["Big Adventure 2"]);
+        assert!(games[0].patterns.iter().any(|p| p.to_lowercase().ends_with(".1911/big adventure 2")));
     }
 }

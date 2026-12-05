@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
+### Added
+
+- Games whose saves a repack redirected away from the manifest's location are now found automatically: a folder named like the game (at least 8 letters) that holds files, directly in Documents, in the public Documents folder, or inside a hidden folder in `%APPDATA%` (for example `%APPDATA%\.1911\<game>`). Such backups restore to the same folder on another PC.
+
 ## [0.1.0] - 2026-10-24
 
 First public release.
@@ -22,5 +28,6 @@ First public release.
 - English, Turkish and Spanish.
 - Installer (per user, no admin rights, optional start with Windows) and portable zip.
 
-[Unreleased]: https://github.com/eneskocamaan/savepoint/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/eneskocamaan/savepoint/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/eneskocamaan/savepoint/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/eneskocamaan/savepoint/releases/tag/v0.1.0
